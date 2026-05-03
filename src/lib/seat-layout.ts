@@ -68,6 +68,17 @@ export interface ParsedLayout {
     width: number
     height: number
   }
+  /** GA zones (only for GENERAL_ADMISSION type) */
+  gaZones?: Array<{
+    id: string
+    name: string
+    x: number
+    y: number
+    width: number
+    height: number
+    capacity: number
+    colorCode: string
+  }>
 }
 
 /**
@@ -160,7 +171,44 @@ function inferEmbeddedRows(
 export function parseLayoutData(layoutData: any): ParsedLayout | null {
   if (!layoutData) return null
   const data = typeof layoutData === 'string' ? JSON.parse(layoutData) : layoutData
-  if (!data || data.type !== 'NUMBERED' || !data.gridSize) return null
+  if (!data) return null
+
+  // ─── GENERAL_ADMISSION: parse GA zones ───────────────────────────
+  if (data.type === 'GENERAL_ADMISSION') {
+    const gaZones: ParsedLayout['gaZones'] = Array.isArray(data.zones)
+      ? data.zones.map((z: any) => ({
+          id: z.id || '',
+          name: z.name || '',
+          x: typeof z.x === 'number' ? z.x : 0,
+          y: typeof z.y === 'number' ? z.y : 0,
+          width: typeof z.width === 'number' ? z.width : 100,
+          height: typeof z.height === 'number' ? z.height : 100,
+          capacity: typeof z.capacity === 'number' ? z.capacity : 0,
+          colorCode: z.colorCode || '#8B8680',
+        }))
+      : []
+
+    const stagePosition = (data.stagePosition && typeof data.stagePosition === 'object' && typeof data.stagePosition.x === 'number')
+      ? { x: data.stagePosition.x, y: data.stagePosition.y, width: data.stagePosition.width || 320, height: data.stagePosition.height || 60 }
+      : undefined
+
+    return {
+      gridSize: { rows: 0, cols: 0 },
+      rowLabels: [],
+      sections: [],
+      aisleColumns: [],
+      rowSeatMap: new Map(),
+      embeddedRows: {},
+      displayRows: [],
+      stagePosition,
+      canvasWidth: typeof data.canvasWidth === 'number' ? data.canvasWidth : undefined,
+      canvasHeight: typeof data.canvasHeight === 'number' ? data.canvasHeight : undefined,
+      gaZones,
+    }
+  }
+
+  // ─── NUMBERED: existing parsing logic ─────────────────────────────
+  if (data.type !== 'NUMBERED' || !data.gridSize) return null
 
   const rawSeats: any[] = data.seats || []
   const rowLabels: string[] = data.rowLabels || []

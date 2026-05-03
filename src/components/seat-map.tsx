@@ -496,6 +496,184 @@ export function SeatMap({ eventId, showDateId, seats: initialSeats, priceCategor
   }
 
   // ═══════════════════════════════════════════════════════════
+  // RENDER: GA Zone Mode (GENERAL_ADMISSION with zones)
+  // ═══════════════════════════════════════════════════════════
+  if (parsedLayout && parsedLayout.gaZones && parsedLayout.gaZones.length > 0) {
+    const zones = parsedLayout.gaZones
+    const canvasW = parsedLayout.canvasWidth || 640
+    const canvasH = parsedLayout.canvasHeight || 480
+    const CONTAINER_MAX_W = 560
+    const scale = Math.min(CONTAINER_MAX_W / canvasW, 1.2)
+    const stagePos = parsedLayout.stagePosition
+
+    // Build zone seat data: group actual seats by zoneName (stored in seat.row for GA)
+    const zoneSeatData = (() => {
+      const map = new Map<string, typeof seats>()
+      for (const zone of zones) {
+        map.set(zone.name, [])
+      }
+      for (const seat of seats) {
+        const zName = (seat as any).zoneName || seat.row
+        if (map.has(zName)) {
+          map.get(zName)!.push(seat)
+        }
+      }
+      return map
+    })()
+
+    const handleZoneClick = (zone: typeof zones[0]) => {
+      // Find the first available seat in this zone and toggle it
+      const zSeats = zoneSeatData.get(zone.name) || []
+      const availableSeat = zSeats.find(s => s.status === 'AVAILABLE' && !selectedSeatCodes.has(s.seatCode))
+      if (availableSeat) {
+        handleSeatClick(availableSeat)
+      }
+    }
+
+    return (
+      <div className="w-full">
+        {/* Lock rejection notice */}
+        {lockRejectionMsg && (
+          <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-800 animate-fade-in flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            {lockRejectionMsg}
+          </div>
+        )}
+
+        <div className="overflow-x-auto pb-4">
+          <div className="min-w-[320px] px-2 flex justify-center">
+            <div
+              className="relative"
+              style={{
+                width: canvasW * scale,
+                height: canvasH * scale,
+              }}
+            >
+              {/* Stage */}
+              {stagePos && (
+                <div
+                  className="absolute pointer-events-none"
+                  style={{
+                    left: stagePos.x * scale,
+                    top: stagePos.y * scale,
+                    width: stagePos.width * scale,
+                    height: stagePos.height * scale,
+                    zIndex: 10,
+                  }}
+                >
+                  <StageRenderer
+                    stageType={'PROSCENIUM'}
+                    size="lg"
+                    fillParent
+                  />
+                </div>
+              )}
+
+              {/* Zone rectangles */}
+              {zones.map((zone) => {
+                const zSeats = zoneSeatData.get(zone.name) || []
+                const available = zSeats.filter(s => s.status === 'AVAILABLE').length
+                const total = zSeats.length
+                const selectedInZone = zSeats.filter(s => selectedSeatCodes.has(s.seatCode)).length
+                const hasAvailable = available > 0
+                const isSelected = selectedInZone > 0
+
+                return (
+                  <button
+                    key={zone.id}
+                    onClick={() => hasAvailable && handleZoneClick(zone)}
+                    disabled={!hasAvailable}
+                    className={cn(
+                      'absolute rounded-lg border-2 flex flex-col items-center justify-center gap-1 transition-all duration-200',
+                      hasAvailable ? 'cursor-pointer hover:scale-[1.02] hover:shadow-lg' : 'cursor-not-allowed opacity-50',
+                      isSelected && 'ring-2 ring-gold ring-offset-2',
+                    )}
+                    style={{
+                      left: zone.x * scale,
+                      top: zone.y * scale,
+                      width: zone.width * scale,
+                      height: zone.height * scale,
+                      backgroundColor: isSelected
+                        ? zone.colorCode + '44'
+                        : zone.colorCode + '18',
+                      borderColor: isSelected
+                        ? '#C8A951'
+                        : zone.colorCode,
+                    }}
+                    title={`${zone.name} — ${available} tersedia dari ${total} kursi`}
+                  >
+                    <span
+                      className="text-xs sm:text-sm font-bold truncate max-w-[90%]"
+                      style={{ color: zone.colorCode }}
+                    >
+                      {zone.name}
+                    </span>
+                    <span className="text-[10px] sm:text-xs text-muted-foreground">
+                      {available}/{total} tersedia
+                    </span>
+                    {isSelected && (
+                      <span className="text-[10px] font-semibold text-gold">
+                        {selectedInZone} dipilih
+                      </span>
+                    )}
+                    {!hasAvailable && total > 0 && (
+                      <span className="text-[10px] text-red-400 font-medium">Habis</span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Selection Summary */}
+        {selectedSeatCodes.size > 0 && (
+          <div className="mt-6 p-4 bg-white rounded-xl border border-gold/20 shadow-sm animate-fade-in">
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+              <div>
+                <p className="text-sm font-medium text-charcoal">
+                  {selectedSeatCodes.size} kursi dipilih
+                </p>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  {selectedSeats.map((s) => s.seatCode).join(', ')}
+                </p>
+                <p className="font-serif text-lg font-semibold text-gold mt-1">
+                  Rp {totalPrice.toLocaleString('id-ID')}
+                </p>
+              </div>
+              <div className="flex items-center gap-3">
+                {lockCountdown && (
+                  <div className={cn(
+                    'px-3 py-1 rounded-full text-xs font-mono font-semibold',
+                    lockCountdown < 120 ? 'bg-red-50 text-danger' : 'bg-gold/10 text-gold-dark'
+                  )}>
+                    ⏱ {formatTime(lockCountdown)}
+                  </div>
+                )}
+                <Button variant="ghost" size="sm" onClick={handleClearSelection} className="text-xs text-muted-foreground">
+                  Batal
+                </Button>
+                <Button
+                  onClick={() => onProceedToCheckout?.(selectedSeats)}
+                  disabled={hasPendingLock}
+                  className="bg-charcoal hover:bg-charcoal/90 text-gold font-medium text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                  title={hasPendingLock ? 'Menunggu konfirmasi kursi...' : undefined}
+                >
+                  {hasPendingLock ? (
+                    <><Loader2 className="w-4 h-4 mr-2 animate-spin" />Mengunci...</>
+                  ) : (
+                    'Lanjut Bayar'
+                  )}
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  // ═══════════════════════════════════════════════════════════
   // RENDER: LayoutData Mode — Flat Grid (1:1 match with editor)
   // ═══════════════════════════════════════════════════════════
   if (parsedLayout) {

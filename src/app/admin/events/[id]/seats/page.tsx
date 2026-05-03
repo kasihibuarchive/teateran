@@ -265,11 +265,21 @@ export default function SeatEditorPage() {
 
   // ─── Check if GA (General Admission) type ───────────────────────────
   const isGA = useMemo(() => {
-    if (parsedLayout) return false // layoutData means NUMBERED
+    if (parsedLayout?.gaZones && parsedLayout.gaZones.length > 0) return true // GA with zones
+    if (parsedLayout) return false // other layoutData means NUMBERED
     if (seats.length === 0) return false
     const uniqueRows = new Set(seats.map(s => s.row))
     return uniqueRows.size <= 5 && seats.length / uniqueRows.size > 10
   }, [seats, parsedLayout])
+
+  // Detect raw layoutData type (before parseLayoutData)
+  const rawLayoutType = useMemo(() => {
+    if (!layoutData) return null
+    const data = typeof layoutData === 'string' ? (() => { try { return JSON.parse(layoutData) } catch { return null } })() : layoutData
+    return data?.type || null
+  }, [layoutData])
+
+  const isGAWithZones = isGA && !!(parsedLayout?.gaZones && parsedLayout.gaZones.length > 0) && rawLayoutType === 'GENERAL_ADMISSION'
 
   // Clear selection when switching days
   useEffect(() => {
@@ -641,6 +651,139 @@ export default function SeatEditorPage() {
     )
   }
 
+  // ─── GA zone data helper: group seats by zoneName ────────────────
+  const gaZoneSeats = useMemo(() => {
+    if (!isGAWithZones) return null
+    const zones = parsedLayout!.gaZones!
+    const zoneMap = new Map<string, { zone: typeof zones[0]; seats: SeatData[] }>()
+    for (const zone of zones) {
+      zoneMap.set(zone.name, { zone, seats: [] })
+    }
+    for (const seat of seats) {
+      const zName = (seat as any).zoneName || seat.row
+      const entry = zoneMap.get(zName)
+      if (entry) {
+        entry.seats.push(seat)
+      }
+    }
+    return zoneMap
+  }, [seats, isGAWithZones, parsedLayout])
+
+  // ─── Render GA Zones (visual zone map + seat management) ───────────
+  function renderGAZones() {
+    if (!parsedLayout?.gaZones || !gaZoneSeats) return null
+    const zones = parsedLayout.gaZones
+    const canvasW = parsedLayout.canvasWidth || 640
+    const canvasH = parsedLayout.canvasHeight || 480
+    const CONTAINER_MAX_W = 480
+    const scale = Math.min(CONTAINER_MAX_W / canvasW, 1)
+    const stagePos = parsedLayout.stagePosition
+
+    return (
+      <div className="space-y-6">
+        {/* Scaled visual zone map */}
+        <div className="flex justify-center">
+          <div
+            className="relative border border-border/30 rounded-lg bg-gray-50/50"
+            style={{
+              width: canvasW * scale,
+              height: canvasH * scale,
+            }}
+          >
+            {/* Stage */}
+            {stagePos && (
+              <div
+                className="absolute pointer-events-none"
+                style={{
+                  left: stagePos.x * scale,
+                  top: stagePos.y * scale,
+                  width: stagePos.width * scale,
+                  height: stagePos.height * scale,
+                  zIndex: 10,
+                }}
+              >
+                <StageRenderer
+                  stageType={'PROSCENIUM'}
+                  size="sm"
+                  fillParent
+                />
+              </div>
+            )}
+
+            {/* Zone rectangles */}
+            {zones.map((zone) => {
+              const zoneData = gaZoneSeats.get(zone.name)
+              const zoneSeatCount = zoneData?.seats.length || 0
+              const available = zoneData?.seats.filter(s => s.status === 'AVAILABLE').length || 0
+              const sold = zoneData?.seats.filter(s => s.status === 'SOLD').length || 0
+              const locked = zoneData?.seats.filter(s => s.status === 'LOCKED_TEMPORARY').length || 0
+              return (
+                <div
+                  key={zone.id}
+                  className="absolute rounded-md border-2 border-white/60 shadow-sm flex flex-col items-center justify-center gap-0.5 cursor-pointer hover:brightness-110 transition-all"
+                  style={{
+                    left: zone.x * scale,
+                    top: zone.y * scale,
+                    width: zone.width * scale,
+                    height: zone.height * scale,
+                    backgroundColor: zone.colorCode + '22',
+                    borderColor: zone.colorCode,
+                  }}
+                >
+                  <span className="text-[10px] font-bold truncate max-w-full px-1" style={{ color: zone.colorCode }}>
+                    {zone.name}
+                  </span>
+                  <span className="text-[9px] text-muted-foreground">
+                    {available}/{zoneSeatCount} available
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+
+        {/* Zone detail cards with seat management */}
+        <div className="space-y-3">
+          {zones.map((zone) => {
+            const zoneData = gaZoneSeats.get(zone.name)
+            const zoneSeats = zoneData?.seats || []
+            const available = zoneSeats.filter(s => s.status === 'AVAILABLE').length
+            const locked = zoneSeats.filter(s => s.status === 'LOCKED_TEMPORARY').length
+            const sold = zoneSeats.filter(s => s.status === 'SOLD').length
+            const unavailable = zoneSeats.filter(s => s.status === 'UNAVAILABLE').length
+            const invitation = zoneSeats.filter(s => s.status === 'INVITATION').length
+            const selectedInZone = zoneSeats.filter(s => selectedSeatCodes.has(s.seatCode)).length
+
+            return (
+              <div key={zone.id} className="rounded-lg border border-border/50 p-4">
+                <div className="flex items-center justify-between mb-3">
+                  <div className="flex items-center gap-2">
+                    <div className="w-3 h-3 rounded-sm" style={{ backgroundColor: zone.colorCode }} />
+                    <span className="text-sm font-semibold">{zone.name}</span>
+                    <span className="text-xs text-muted-foreground">
+                      ({zoneSeats.length}/{zone.capacity})
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 text-[11px]">
+                    <span className="text-emerald-600">{available} tersedia</span>
+                    <span className="text-amber-600">{locked} dikunci</span>
+                    <span className="text-red-500">{sold} terjual</span>
+                    {selectedInZone > 0 && (
+                      <span className="text-gold font-medium">{selectedInZone} dipilih</span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {zoneSeats.map((seat) => renderSeatButton(seat, undefined, undefined))}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      </div>
+    )
+  }
+
   // ─── Loading & Empty states ─────────────────────────────────────────
   if (isLoading) {
     return (
@@ -908,7 +1051,10 @@ export default function SeatEditorPage() {
               id="admin-grid-wrapper"
               style={!isCanvasMode && stageLayout && stageLayout.hasCustomStagePos ? { paddingTop: stageLayout.paddingTop } : undefined}
             >
-              {parsedLayout ? (
+              {isGAWithZones ? (
+                /* ─── GA Zone View: visual map + seat management ─── */
+                renderGAZones()
+              ) : parsedLayout ? (
                 /* Centered wrapper — canvas mode has its own stage/objects inside */
                 <div className={cn(
                   isCanvasMode
