@@ -107,10 +107,11 @@ interface Section {
 interface Zone {
   id: string
   name: string
-  r: number
-  c: number
-  w: number
-  h: number
+  // Pixel-based position & size (freeform, not grid)
+  x: number
+  y: number
+  width: number
+  height: number
   capacity: number
   colorCode: string
 }
@@ -152,9 +153,11 @@ interface NumberedLayout {
 
 interface GALayout {
   type: 'GENERAL_ADMISSION'
-  gridSize: GridSize
+  canvasWidth: number
+  canvasHeight: number
   zones: Zone[]
   objects?: LayoutObject[]
+  stagePosition?: Bounds
 }
 
 type LayoutData = NumberedLayout | GALayout
@@ -335,7 +338,8 @@ function getDefaultLayout(type: 'NUMBERED' | 'GENERAL_ADMISSION'): LayoutData {
   }
   return {
     type: 'GENERAL_ADMISSION',
-    gridSize: { rows: 12, cols: 16 },
+    canvasWidth: DEFAULT_CANVAS_W,
+    canvasHeight: DEFAULT_CANVAS_H,
     zones: [],
   }
 }
@@ -481,11 +485,32 @@ function normalizeLayoutData(raw: any, fallbackType: 'NUMBERED' | 'GENERAL_ADMIS
     }
   }
 
-  const zones = Array.isArray(raw.zones) ? raw.zones : []
+  const zones = Array.isArray(raw.zones) ? raw.zones.map(migrateOldZone) : []
   return {
     type: 'GENERAL_ADMISSION',
-    gridSize,
+    canvasWidth: Number(raw.canvasWidth) || DEFAULT_CANVAS_W,
+    canvasHeight: Number(raw.canvasHeight) || DEFAULT_CANVAS_H,
     zones,
+  }
+}
+
+function migrateOldZone(z: any): Zone {
+  if (typeof z.x === 'number' && typeof z.y === 'number' && typeof z.width === 'number' && typeof z.height === 'number') {
+    return z as Zone
+  }
+  const r = Number(z.r) || 0
+  const c = Number(z.c) || 0
+  const w = Number(z.w) || 1
+  const h = Number(z.h) || 1
+  return {
+    id: z.id || generateId(),
+    name: z.name || 'Zone',
+    x: c * CELL_SIZE,
+    y: r * CELL_SIZE,
+    width: w * CELL_SIZE,
+    height: h * CELL_SIZE,
+    capacity: z.capacity || 0,
+    colorCode: z.colorCode || DEFAULT_COLORS[0],
   }
 }
 
@@ -604,7 +629,7 @@ export function CanvasEditor({
   const [isCreatingZone, setIsCreatingZone] = useState(false)
   const [isResizingZone, setIsResizingZone] = useState(false)
   const [zoneDragStart, setZoneDragStart] = useState<{ x: number; y: number } | null>(null)
-  const [zoneCreateStart, setZoneCreateStart] = useState<{ r: number; c: number } | null>(null)
+  const [zoneCreateStart, setZoneCreateStart] = useState<{ x: number; y: number } | null>(null)
   const [zoneResizeHandle, setZoneResizeHandle] = useState<string | null>(null)
 
   // Paint mode UI state (NUMBERED) - not stored in history
@@ -613,7 +638,7 @@ export function CanvasEditor({
 
   // GA zone refs
   const isCreatingZoneRef = useRef(false)
-  const zoneCreateStartRef = useRef<{ r: number; c: number } | null>(null)
+  const zoneCreateStartRef = useRef<{ x: number; y: number } | null>(null)
   const isDraggingZoneRef = useRef(false)
   const zoneDragStartRef = useRef<{ x: number; y: number } | null>(null)
   const isResizingZoneRef = useRef(false)
@@ -647,7 +672,7 @@ export function CanvasEditor({
   const isNumbered = safeLayoutData.type === 'NUMBERED'
   const gridSize = useMemo(() => {
     try {
-      if (safeLayoutData.gridSize && typeof safeLayoutData.gridSize === 'object') {
+      if (safeLayoutData.type === 'NUMBERED' && safeLayoutData.gridSize && typeof safeLayoutData.gridSize === 'object') {
         return {
           rows: Math.max(1, Math.min(MAX_GRID, Number(safeLayoutData.gridSize.rows) || 1)),
           cols: Math.max(1, Math.min(MAX_GRID, Number(safeLayoutData.gridSize.cols) || 1)),
@@ -667,13 +692,17 @@ export function CanvasEditor({
   }, [safeLayoutData])
 
   const canvasWidth = useMemo(() => {
-    if (safeLayoutData.type !== 'NUMBERED') return DEFAULT_CANVAS_W
-    return Number((safeLayoutData as NumberedLayout).canvasWidth) || DEFAULT_CANVAS_W
+    if (safeLayoutData.type === 'NUMBERED') {
+      return Number((safeLayoutData as NumberedLayout).canvasWidth) || DEFAULT_CANVAS_W
+    }
+    return Number((safeLayoutData as GALayout).canvasWidth) || DEFAULT_CANVAS_W
   }, [safeLayoutData])
 
   const canvasHeight = useMemo(() => {
-    if (safeLayoutData.type !== 'NUMBERED') return DEFAULT_CANVAS_H
-    return Number((safeLayoutData as NumberedLayout).canvasHeight) || DEFAULT_CANVAS_H
+    if (safeLayoutData.type === 'NUMBERED') {
+      return Number((safeLayoutData as NumberedLayout).canvasHeight) || DEFAULT_CANVAS_H
+    }
+    return Number((safeLayoutData as GALayout).canvasHeight) || DEFAULT_CANVAS_H
   }, [safeLayoutData])
 
   // Section color lookup
@@ -1231,33 +1260,58 @@ export function CanvasEditor({
   }, [updateLayout])
 
   // ═════════════════════════════════════════
-  // GENERAL_ADMISSION Mode Handlers
+  // GENERAL_ADMISSION Mode Handlers (Freeform Pixel-Based)
   // ═════════════════════════════════════════
 
-  const getCellFromEvent = useCallback(
-    (e: React.MouseEvent): { r: number; c: number } | null => {
+  const getGACanvasPos = useCallback(
+    (e: React.MouseEvent): { x: number; y: number } | null => {
       const container = gridContainerRef.current
       if (!container) return null
       const rect = container.getBoundingClientRect()
       const x = e.clientX - rect.left
       const y = e.clientY - rect.top
-      const c = Math.floor(x / CELL_SIZE)
-      const r = Math.floor(y / CELL_SIZE)
-      if (r < 0 || r >= gridSize.rows || c < 0 || c >= gridSize.cols) return null
-      return { r, c }
+      if (x < 0 || y < 0) return null
+      return { x, y }
     },
-    [gridSize]
+    []
   )
 
-  const handleGridMouseDown = useCallback((e: React.MouseEvent) => {
-    if (isPreview || layoutData.type !== 'GENERAL_ADMISSION') return
-    const cell = getCellFromEvent(e)
-    if (!cell) return
+  const getGAZoneAtPos = useCallback((x: number, y: number): Zone | null => {
+    if (safeLayoutData.type !== 'GENERAL_ADMISSION') return null
+    const zones = Array.isArray((safeLayoutData as GALayout).zones) ? (safeLayoutData as GALayout).zones : []
+    // Iterate in reverse so topmost (last drawn) zone is found first
+    for (let i = zones.length - 1; i >= 0; i--) {
+      const z = zones[i]
+      if (x >= z.x && x <= z.x + z.width && y >= z.y && y <= z.y + z.height) {
+        return z
+      }
+    }
+    return null
+  }, [safeLayoutData])
 
+  const getZoneResizeHandle = useCallback((px: number, py: number, zone: Zone): string | null => {
+    const handleSize = 10
+    const left = zone.x; const top = zone.y
+    const right = zone.x + zone.width; const bottom = zone.y + zone.height
+    const nearL = Math.abs(px - left) < handleSize; const nearR = Math.abs(px - right) < handleSize
+    const nearT = Math.abs(py - top) < handleSize; const nearB = Math.abs(py - bottom) < handleSize
+    if (nearT && nearL) return 'nw'; if (nearT && nearR) return 'ne'
+    if (nearB && nearL) return 'sw'; if (nearB && nearR) return 'se'
+    if (nearT) return 'n'; if (nearB) return 's'; if (nearL) return 'w'; if (nearR) return 'e'
+    return null
+  }, [])
+
+  const handleGAMouseDown = useCallback((e: React.MouseEvent) => {
+    if (isPreview || safeLayoutData.type !== 'GENERAL_ADMISSION' || elementsLocked) return
+    const pos = getGACanvasPos(e)
+    if (!pos) return
+
+    // Check resize handle on selected zone first
     if (selectedZoneId) {
-      const zone = layoutData.zones.find((z: Zone) => z.id === selectedZoneId)
+      const zones = Array.isArray((safeLayoutData as GALayout).zones) ? (safeLayoutData as GALayout).zones : []
+      const zone = zones.find(z => z.id === selectedZoneId)
       if (zone) {
-        const handle = getZoneResizeHandle(e, zone)
+        const handle = getZoneResizeHandle(pos.x, pos.y, zone)
         if (handle) {
           setIsResizingZone(true); isResizingZoneRef.current = true
           setZoneResizeHandle(handle); zoneResizeHandleRef.current = handle
@@ -1266,22 +1320,27 @@ export function CanvasEditor({
         }
       }
     }
-    const clickedZone = layoutData.zones.find((z: Zone) => cell.r >= z.r && cell.r < z.r + z.h && cell.c >= z.c && cell.c < z.c + z.w)
+
+    // Check if clicking on an existing zone (for drag)
+    const clickedZone = getGAZoneAtPos(pos.x, pos.y)
     if (clickedZone) {
       setSelectedZoneId(clickedZone.id); selectedZoneIdRef.current = clickedZone.id
       setIsDraggingZone(true); isDraggingZoneRef.current = true
       setZoneDragStart({ x: e.clientX, y: e.clientY }); zoneDragStartRef.current = { x: e.clientX, y: e.clientY }
       return
     }
+
+    // Start creating a new zone
     setSelectedZoneId(null); selectedZoneIdRef.current = null
     setIsCreatingZone(true); isCreatingZoneRef.current = true
-    setZoneCreateStart(cell); zoneCreateStartRef.current = cell
-  }, [isPreview, layoutData, selectedZoneId, getCellFromEvent])
+    setZoneCreateStart({ x: pos.x, y: pos.y }); zoneCreateStartRef.current = { x: pos.x, y: pos.y }
+  }, [isPreview, safeLayoutData, selectedZoneId, elementsLocked, getGACanvasPos, getGAZoneAtPos, getZoneResizeHandle])
 
-  const handleGridMouseMove = useCallback((e: React.MouseEvent) => {
-    if (layoutData.type !== 'GENERAL_ADMISSION') return
-    const cell = getCellFromEvent(e)
-    if (cell) currentCellRef.current = cell
+  const handleGAMouseMove = useCallback((e: React.MouseEvent) => {
+    if (safeLayoutData.type !== 'GENERAL_ADMISSION') return
+    const pos = getGACanvasPos(e)
+    if (pos) currentCellRef.current = { r: Math.round(pos.y), c: Math.round(pos.x) }
+
     const _isDraggingZone = isDraggingZoneRef.current
     const _selectedZoneId = selectedZoneIdRef.current
     const _zoneDragStart = zoneDragStartRef.current
@@ -1289,58 +1348,81 @@ export function CanvasEditor({
     const _zoneResizeHandle = zoneResizeHandleRef.current
 
     if (_isDraggingZone && _selectedZoneId && _zoneDragStart) {
-      const dx = Math.round((e.clientX - _zoneDragStart.x) / CELL_SIZE)
-      const dy = Math.round((e.clientY - _zoneDragStart.y) / CELL_SIZE)
+      const dx = e.clientX - _zoneDragStart.x
+      const dy = e.clientY - _zoneDragStart.y
       updateLayout(prev => {
         if (prev.type !== 'GENERAL_ADMISSION') return prev
-        return { ...prev, zones: prev.zones.map(z => z.id === _selectedZoneId ? { ...z, r: Math.max(0, Math.min(gridSize.rows - z.h, z.r + dy)), c: Math.max(0, Math.min(gridSize.cols - z.w, z.c + dx)) } : z) }
-      })
-      setZoneDragStart({ x: e.clientX, y: e.clientY }); zoneDragStartRef.current = { x: e.clientX, y: e.clientY }
-    }
-    if (_isResizingZone && _selectedZoneId && _zoneDragStart && _zoneResizeHandle) {
-      const dx = Math.round((e.clientX - _zoneDragStart.x) / CELL_SIZE)
-      const dy = Math.round((e.clientY - _zoneDragStart.y) / CELL_SIZE)
-      updateLayout(prev => {
-        if (prev.type !== 'GENERAL_ADMISSION') return prev
+        const cw = (prev as GALayout).canvasWidth || DEFAULT_CANVAS_W
+        const ch = (prev as GALayout).canvasHeight || DEFAULT_CANVAS_H
         return { ...prev, zones: prev.zones.map(z => {
           if (z.id !== _selectedZoneId) return z
-          let { r, c, w, h } = z
-          if (_zoneResizeHandle.includes('e')) w = Math.max(1, Math.min(gridSize.cols - c, w + dx))
-          if (_zoneResizeHandle.includes('w')) { const nc = Math.max(0, Math.min(c + dx, c + w - 1)); w = w + (c - nc); c = nc }
-          if (_zoneResizeHandle.includes('s')) h = Math.max(1, Math.min(gridSize.rows - r, h + dy))
-          if (_zoneResizeHandle.includes('n')) { const nr = Math.max(0, Math.min(r + dy, r + h - 1)); h = h + (r - nr); r = nr }
-          return { ...z, r, c, w, h }
+          let nx = z.x + dx
+          let ny = z.y + dy
+          // Clamp to canvas bounds
+          nx = Math.max(0, Math.min(cw - z.width, nx))
+          ny = Math.max(0, Math.min(ch - z.height, ny))
+          return { ...z, x: nx, y: ny }
         }) }
       })
       setZoneDragStart({ x: e.clientX, y: e.clientY }); zoneDragStartRef.current = { x: e.clientX, y: e.clientY }
     }
-  }, [layoutData.type, gridSize, updateLayout, getCellFromEvent])
 
-  const createZoneFromDrag = useCallback((endCell: { r: number; c: number }) => {
-    const start = zoneCreateStartRef.current
-    if (!start) return
-    const r = Math.min(start.r, endCell.r); const c = Math.min(start.c, endCell.c)
-    const w = Math.abs(endCell.c - start.c) + 1; const h = Math.abs(endCell.r - start.r) + 1
-    if (w < 1 || h < 1) return
-    const newZone: Zone = {
-      id: generateId(), name: 'Zone Baru', r, c, w, h,
-      capacity: w * h,
-      colorCode: DEFAULT_COLORS[(layoutData.type === 'GENERAL_ADMISSION' ? layoutData.zones : []).length % DEFAULT_COLORS.length],
+    if (_isResizingZone && _selectedZoneId && _zoneDragStart && _zoneResizeHandle) {
+      const dx = e.clientX - _zoneDragStart.x
+      const dy = e.clientY - _zoneDragStart.y
+      updateLayout(prev => {
+        if (prev.type !== 'GENERAL_ADMISSION') return prev
+        const cw = (prev as GALayout).canvasWidth || DEFAULT_CANVAS_W
+        const ch = (prev as GALayout).canvasHeight || DEFAULT_CANVAS_H
+        return { ...prev, zones: prev.zones.map(z => {
+          if (z.id !== _selectedZoneId) return z
+          let { x, y, width, height } = z
+          const MIN_SIZE = 20
+          if (_zoneResizeHandle.includes('e')) width = Math.max(MIN_SIZE, Math.min(cw - x, width + dx))
+          if (_zoneResizeHandle.includes('w')) {
+            const nx = x + dx
+            const clampedNx = Math.max(0, Math.min(x + width - MIN_SIZE, nx))
+            width = width + (x - clampedNx)
+            x = clampedNx
+          }
+          if (_zoneResizeHandle.includes('s')) height = Math.max(MIN_SIZE, Math.min(ch - y, height + dy))
+          if (_zoneResizeHandle.includes('n')) {
+            const ny = y + dy
+            const clampedNy = Math.max(0, Math.min(y + height - MIN_SIZE, ny))
+            height = height + (y - clampedNy)
+            y = clampedNy
+          }
+          return { ...z, x, y, width, height }
+        }) }
+      })
+      setZoneDragStart({ x: e.clientX, y: e.clientY }); zoneDragStartRef.current = { x: e.clientX, y: e.clientY }
     }
-    updateLayout(prev => {
-      if (prev.type !== 'GENERAL_ADMISSION') return prev
-      return { ...prev, zones: [...prev.zones, newZone] }
-    })
-    setSelectedZoneId(newZone.id); selectedZoneIdRef.current = newZone.id
-    setIsCreatingZone(false); isCreatingZoneRef.current = false
-    setZoneCreateStart(null); zoneCreateStartRef.current = null
-  }, [layoutData, updateLayout])
+  }, [safeLayoutData.type, updateLayout, getGACanvasPos])
 
-  const handleGridMouseUp = useCallback((e: React.MouseEvent) => {
+  const handleGAMouseUp = useCallback((e: React.MouseEvent) => {
+    const pos = getGACanvasPos(e)
     if (isCreatingZoneRef.current && zoneCreateStartRef.current) {
-      const cell = getCellFromEvent(e)
-      if (cell) createZoneFromDrag(cell)
-      else if (currentCellRef.current) createZoneFromDrag(currentCellRef.current)
+      const startPos = zoneCreateStartRef.current
+      const endPos = pos || { x: startPos.x, y: startPos.y }
+      const x = Math.min(startPos.x, endPos.x)
+      const y = Math.min(startPos.y, endPos.y)
+      const width = Math.abs(endPos.x - startPos.x)
+      const height = Math.abs(endPos.y - startPos.y)
+      if (width >= 10 && height >= 10) {
+        const gaZones = Array.isArray((safeLayoutData as GALayout).zones) ? (safeLayoutData as GALayout).zones : []
+        const newZone: Zone = {
+          id: generateId(),
+          name: 'Zone Baru',
+          x, y, width, height,
+          capacity: 0,
+          colorCode: DEFAULT_COLORS[gaZones.length % DEFAULT_COLORS.length],
+        }
+        updateLayout(prev => {
+          if (prev.type !== 'GENERAL_ADMISSION') return prev
+          return { ...prev, zones: [...prev.zones, newZone] }
+        })
+        setSelectedZoneId(newZone.id); selectedZoneIdRef.current = newZone.id
+      }
     }
     setIsDraggingZone(false); isDraggingZoneRef.current = false
     setIsResizingZone(false); isResizingZoneRef.current = false
@@ -1349,9 +1431,9 @@ export function CanvasEditor({
     setZoneCreateStart(null); zoneCreateStartRef.current = null
     setZoneResizeHandle(null); zoneResizeHandleRef.current = null
     currentCellRef.current = null
-  }, [getCellFromEvent, createZoneFromDrag])
+  }, [getGACanvasPos, safeLayoutData, updateLayout])
 
-  const handleGridMouseLeave = useCallback(() => {
+  const handleGAMouseLeave = useCallback(() => {
     setIsDraggingZone(false); isDraggingZoneRef.current = false
     setIsResizingZone(false); isResizingZoneRef.current = false
     setIsCreatingZone(false); isCreatingZoneRef.current = false
@@ -1362,13 +1444,6 @@ export function CanvasEditor({
     isPaintDraggingRef.current = false
     lastPaintedPosRef.current = null
   }, [])
-
-  const handleGACellClick = useCallback((r: number, c: number) => {
-    if (isPreview || layoutData.type !== 'GENERAL_ADMISSION') return
-    if (isCreatingZone && zoneCreateStart) { createZoneFromDrag({ r, c }); return }
-    const clickedZone = layoutData.zones.find((z: Zone) => r >= z.r && r < z.r + z.h && c >= z.c && c < z.c + z.w)
-    setSelectedZoneId(clickedZone ? clickedZone.id : null)
-  }, [isPreview, layoutData, isCreatingZone, zoneCreateStart, createZoneFromDrag])
 
   const updateZoneProperty = useCallback((zoneId: string, updates: Partial<Zone>) => {
     updateLayout(prev => {
@@ -1385,21 +1460,25 @@ export function CanvasEditor({
     if (selectedZoneId === zoneId) setSelectedZoneId(null)
   }, [updateLayout, selectedZoneId])
 
-  const getZoneResizeHandle = useCallback((e: React.MouseEvent, zone: Zone): string | null => {
-    const container = gridContainerRef.current
-    if (!container) return null
-    const rect = container.getBoundingClientRect()
-    const x = e.clientX - rect.left; const y = e.clientY - rect.top
-    const left = zone.c * CELL_SIZE; const top = zone.r * CELL_SIZE
-    const right = (zone.c + zone.w) * CELL_SIZE; const bottom = (zone.r + zone.h) * CELL_SIZE
-    const handleSize = 8
-    const nearL = Math.abs(x - left) < handleSize; const nearR = Math.abs(x - right) < handleSize
-    const nearT = Math.abs(y - top) < handleSize; const nearB = Math.abs(y - bottom) < handleSize
-    if (nearT && nearL) return 'nw'; if (nearT && nearR) return 'ne'
-    if (nearB && nearL) return 'sw'; if (nearB && nearR) return 'se'
-    if (nearT) return 'n'; if (nearB) return 's'; if (nearL) return 'w'; if (nearR) return 'e'
-    return null
-  }, [])
+  const addNewZone = useCallback(() => {
+    const gaZones = Array.isArray((safeLayoutData as GALayout).zones) ? (safeLayoutData as GALayout).zones : []
+    const offset = (gaZones.length % 5) * 20
+    const newZone: Zone = {
+      id: generateId(),
+      name: 'Zone Baru',
+      x: 20 + offset,
+      y: 20 + offset,
+      width: 160,
+      height: 100,
+      capacity: 0,
+      colorCode: DEFAULT_COLORS[gaZones.length % DEFAULT_COLORS.length],
+    }
+    updateLayout(prev => {
+      if (prev.type !== 'GENERAL_ADMISSION') return prev
+      return { ...prev, zones: [...prev.zones, newZone] }
+    })
+    setSelectedZoneId(newZone.id); selectedZoneIdRef.current = newZone.id
+  }, [safeLayoutData, updateLayout])
 
   useEffect(() => {
     const handleGlobalMouseUp = () => {
@@ -1424,8 +1503,12 @@ export function CanvasEditor({
       exportData.thrustWidth = thrustWidth
       exportData.thrustDepth = thrustDepth
     }
+    if (exportData.type === 'GENERAL_ADMISSION') {
+      exportData.canvasWidth = canvasWidth
+      exportData.canvasHeight = canvasHeight
+    }
     return exportData
-  }, [layoutData, objects, stageType, thrustWidth, thrustDepth, stagePosition])
+  }, [layoutData, objects, stageType, thrustWidth, thrustDepth, stagePosition, canvasWidth, canvasHeight])
 
   // ═════════════════════════════════════════
   // Render helpers
@@ -1652,43 +1735,82 @@ export function CanvasEditor({
     }
   }
 
-  // ─── GA Grid Render ────────────────────
-  const renderGAGrid = () => {
+  // ─── GA Canvas Render (Freeform Pixel-Based) ────────────────────
+  const renderGACanvas = () => {
     try {
       if (safeLayoutData.type !== 'GENERAL_ADMISSION') return null
-      const { rows, cols } = gridSize
       const gaZones = Array.isArray((safeLayoutData as GALayout).zones) ? (safeLayoutData as GALayout).zones : []
+      const cw = canvasWidth
+      const ch = canvasHeight
+
+      // Compute creation preview bounds
+      let createPreview: { x: number; y: number; width: number; height: number } | null = null
+      if (isCreatingZone && zoneCreateStart && currentCellRef.current) {
+        const sx = zoneCreateStart.x
+        const sy = zoneCreateStart.y
+        const ex = currentCellRef.current.c
+        const ey = currentCellRef.current.r
+        createPreview = {
+          x: Math.min(sx, ex),
+          y: Math.min(sy, ey),
+          width: Math.abs(ex - sx),
+          height: Math.abs(ey - sy),
+        }
+      }
 
       return (
         <div ref={gridContainerRef}
           className="relative select-none rounded-lg border-2 border-dashed border-gold/20 bg-gold/[0.02] cursor-crosshair"
-          style={{ width: cols * CELL_SIZE, height: rows * CELL_SIZE, minWidth: cols * CELL_SIZE, minHeight: rows * CELL_SIZE }}
-          onMouseDown={handleGridMouseDown} onMouseMove={handleGridMouseMove} onMouseUp={handleGridMouseUp} onMouseLeave={handleGridMouseLeave}
+          style={{ width: cw, height: ch, minWidth: cw, minHeight: ch }}
+          onMouseDown={handleGAMouseDown} onMouseMove={handleGAMouseMove} onMouseUp={handleGAMouseUp} onMouseLeave={handleGAMouseLeave}
         >
+          {/* Dotted background pattern */}
           <div className="absolute inset-0 rounded-lg overflow-hidden pointer-events-none"
-            style={{ backgroundImage: `linear-gradient(to right, rgba(200,169,81,0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(200,169,81,0.08) 1px, transparent 1px)`, backgroundSize: `${CELL_SIZE}px ${CELL_SIZE}px` }}
+            style={{
+              backgroundImage: `radial-gradient(circle, rgba(200,169,81,0.12) 1px, transparent 1px)`,
+              backgroundSize: '20px 20px',
+              backgroundPosition: '10px 10px',
+            }}
           />
+
+          {/* Draggable stage */}
+          {renderDraggableStage()}
+
+          {/* Zones */}
           {gaZones.map(zone => {
             const isSelected = zone.id === selectedZoneId
             return (
               <div key={zone.id}
-                className={cn('absolute rounded-md border-2 flex flex-col items-center justify-center gap-1 transition-shadow duration-150', isSelected ? 'shadow-lg ring-2 ring-gold/30' : 'shadow-sm hover:shadow-md', isPreview && 'pointer-events-none')}
-                style={{ left: zone.c * CELL_SIZE, top: zone.r * CELL_SIZE, width: zone.w * CELL_SIZE, height: zone.h * CELL_SIZE, backgroundColor: zone.colorCode + '25', borderColor: isSelected ? zone.colorCode : zone.colorCode + '80', cursor: isPreview ? 'default' : isDraggingZone && isSelected ? 'grabbing' : 'grab' }}
-                onClick={e => { e.stopPropagation(); if (!isPreview) setSelectedZoneId(zone.id) }}
+                className={cn('absolute rounded-md border-2 flex flex-col items-center justify-center gap-1 transition-shadow duration-150',
+                  isSelected ? 'shadow-lg ring-2 ring-gold/30' : 'shadow-sm hover:shadow-md',
+                  isPreview && 'pointer-events-none')}
+                style={{
+                  left: zone.x,
+                  top: zone.y,
+                  width: zone.width,
+                  height: zone.height,
+                  backgroundColor: zone.colorCode + '25',
+                  borderColor: isSelected ? zone.colorCode : zone.colorCode + '80',
+                  cursor: isPreview ? 'default' : isDraggingZone && isSelected ? 'grabbing' : 'grab',
+                  zIndex: isSelected ? 10 : 2,
+                }}
+                onClick={e => { e.stopPropagation(); if (!isPreview) { setSelectedZoneId(zone.id); selectedZoneIdRef.current = zone.id } }}
               >
                 <span className="text-[9px] font-bold leading-tight text-center px-1 truncate w-full" style={{ color: zone.colorCode }}>{zone.name}</span>
-                <span className="text-[8px] text-muted-foreground">{zone.capacity} kursi</span>
+                <span className="text-[8px] text-muted-foreground">
+                  {zone.capacity > 0 ? `${zone.capacity} orang` : 'Set kapasitas'}
+                </span>
                 {isSelected && !isPreview && (
                   <>
                     {(['nw', 'ne', 'sw', 'se'] as const).map(pos => (
                       <div key={pos}
-                        className={cn('absolute w-2 h-2 rounded-full border-2 bg-white',
-                          pos === 'nw' && 'top-[-4px] left-[-4px] cursor-nw-resize',
-                          pos === 'ne' && 'top-[-4px] right-[-4px] cursor-ne-resize',
-                          pos === 'sw' && 'bottom-[-4px] left-[-4px] cursor-sw-resize',
-                          pos === 'se' && 'bottom-[-4px] right-[-4px] cursor-se-resize')}
+                        className={cn('absolute w-2.5 h-2.5 rounded-full border-2 bg-white',
+                          pos === 'nw' && 'top-[-5px] left-[-5px] cursor-nw-resize',
+                          pos === 'ne' && 'top-[-5px] right-[-5px] cursor-ne-resize',
+                          pos === 'sw' && 'bottom-[-5px] left-[-5px] cursor-sw-resize',
+                          pos === 'se' && 'bottom-[-5px] right-[-5px] cursor-se-resize')}
                         style={{ borderColor: zone.colorCode }}
-                        onMouseDown={e => { e.stopPropagation(); setIsResizingZone(true); setZoneResizeHandle(pos); setZoneDragStart({ x: e.clientX, y: e.clientY }) }}
+                        onMouseDown={e => { e.stopPropagation(); setIsResizingZone(true); isResizingZoneRef.current = true; setZoneResizeHandle(pos); zoneResizeHandleRef.current = pos; setZoneDragStart({ x: e.clientX, y: e.clientY }); zoneDragStartRef.current = { x: e.clientX, y: e.clientY } }}
                       />
                     ))}
                     {(['n', 's', 'e', 'w'] as const).map(pos => (
@@ -1699,7 +1821,7 @@ export function CanvasEditor({
                           pos === 'e' && 'right-[-3px] top-1/2 -translate-y-1/2 h-6 w-1.5 cursor-e-resize rounded-sm',
                           pos === 'w' && 'left-[-3px] top-1/2 -translate-y-1/2 h-6 w-1.5 cursor-w-resize rounded-sm')}
                         style={{ borderColor: zone.colorCode }}
-                        onMouseDown={e => { e.stopPropagation(); setIsResizingZone(true); setZoneResizeHandle(pos); setZoneDragStart({ x: e.clientX, y: e.clientY }) }}
+                        onMouseDown={e => { e.stopPropagation(); setIsResizingZone(true); isResizingZoneRef.current = true; setZoneResizeHandle(pos); zoneResizeHandleRef.current = pos; setZoneDragStart({ x: e.clientX, y: e.clientY }); zoneDragStartRef.current = { x: e.clientX, y: e.clientY } }}
                       />
                     ))}
                   </>
@@ -1707,17 +1829,36 @@ export function CanvasEditor({
               </div>
             )
           })}
-          {isCreatingZone && zoneCreateStart && currentCellRef.current && (
+
+          {/* Zone creation preview */}
+          {createPreview && createPreview.width >= 2 && createPreview.height >= 2 && (
             <div className="absolute border-2 border-dashed border-gold/60 rounded-md bg-gold/10 pointer-events-none"
-              style={{ left: Math.min(zoneCreateStart.c, currentCellRef.current.c) * CELL_SIZE, top: Math.min(zoneCreateStart.r, currentCellRef.current.r) * CELL_SIZE, width: (Math.abs(currentCellRef.current.c - zoneCreateStart.c) + 1) * CELL_SIZE, height: (Math.abs(currentCellRef.current.r - zoneCreateStart.r) + 1) * CELL_SIZE }}
+              style={{
+                left: createPreview.x,
+                top: createPreview.y,
+                width: createPreview.width,
+                height: createPreview.height,
+              }}
             />
           )}
+
+          {/* Draggable objects */}
           {renderDraggableObjects()}
+
+          {/* Empty state */}
+          {gaZones.length === 0 && !isCreatingZone && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+              <Square className="w-8 h-8 text-muted-foreground/20 mb-2" />
+              <p className="text-xs text-muted-foreground/40 text-center px-4">
+                Klik & drag untuk membuat zona pertama, atau gunakan tombol &quot;Tambah&quot; di panel kiri.
+              </p>
+            </div>
+          )}
         </div>
       )
     } catch (err) {
-      console.error('[CanvasEditor] renderGAGrid error:', err)
-      setRenderError(`renderGAGrid: ${err instanceof Error ? err.message : String(err)}`)
+      console.error('[CanvasEditor] renderGACanvas error:', err)
+      setRenderError(`renderGACanvas: ${err instanceof Error ? err.message : String(err)}`)
       return <div className="text-center text-red-500 py-8">Error: {err instanceof Error ? err.message : String(err)}</div>
     }
   }
@@ -1974,13 +2115,16 @@ export function CanvasEditor({
             {!isNumbered && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-[11px] uppercase tracking-wider text-warm-white/40 font-medium">Zona</h3>
-                  <span className="text-[10px] text-gold/60">Klik & drag untuk buat zona baru</span>
+                  <h3 className="text-[11px] uppercase tracking-wider text-warm-white/40 font-medium">Zona GA</h3>
+                  <Button variant="ghost" size="sm" onClick={addNewZone}
+                    className="h-6 px-2 text-[10px] text-gold hover:text-gold hover:bg-gold/15">
+                    <Plus className="w-3 h-3 mr-1" />Tambah
+                  </Button>
                 </div>
                 {(Array.isArray((safeLayoutData as GALayout).zones) && (safeLayoutData as GALayout).zones.length === 0) ? (
                   <div className="text-center py-6 bg-white/5 rounded-lg">
                     <Square className="w-8 h-8 text-warm-white/20 mx-auto mb-2" />
-                    <p className="text-[10px] text-warm-white/30">Klik dan drag pada grid untuk membuat zona pertama</p>
+                    <p className="text-[10px] text-warm-white/30">Belum ada zona. Klik & drag pada kanvas atau &quot;Tambah&quot;.</p>
                   </div>
                 ) : (
                   <div className="space-y-1.5 max-h-64 overflow-y-auto">
@@ -1993,7 +2137,9 @@ export function CanvasEditor({
                         <div className="w-4 h-4 rounded-sm shrink-0" style={{ backgroundColor: zone.colorCode }} />
                         <div className="flex-1 min-w-0">
                           <div className="text-xs font-medium text-warm-white/80 truncate">{zone.name}</div>
-                          <div className="text-[9px] text-warm-white/40">{zone.w}×{zone.h} · {zone.capacity} kursi</div>
+                          <div className="text-[9px] text-warm-white/40">
+                            {zone.capacity > 0 ? `${zone.capacity} orang` : 'Belum set kapasitas'}
+                          </div>
                         </div>
                         <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
                           <Button variant="ghost" size="sm" onClick={e => { e.stopPropagation(); deleteZone(zone.id) }} className="h-5 w-5 p-0 text-warm-white/40 hover:text-danger"><Trash2 className="w-3 h-3" /></Button>
@@ -2077,9 +2223,9 @@ export function CanvasEditor({
                     <div><label className="text-[10px] text-warm-white/50 block mb-1">Nama Zona</label>
                       <Input value={selectedZone.name} onChange={e => updateZoneProperty(selectedZone.id, { name: e.target.value })}
                         className="h-7 text-xs bg-white/10 border-white/10 text-warm-white placeholder:text-warm-white/30" placeholder="Nama zona" /></div>
-                    <div><label className="text-[10px] text-warm-white/50 block mb-1">Kapasitas</label>
-                      <Input type="number" value={selectedZone.capacity} onChange={e => updateZoneProperty(selectedZone.id, { capacity: Math.max(0, parseInt(e.target.value) || 0) })}
-                        className="h-7 text-xs bg-white/10 border-white/10 text-warm-white" min={0} /></div>
+                    <div><label className="text-[10px] text-warm-white/50 block mb-1">Kapasitas (orang)</label>
+                      <Input type="number" value={selectedZone.capacity || ''} onChange={e => updateZoneProperty(selectedZone.id, { capacity: Math.max(0, parseInt(e.target.value) || 0) })}
+                        className="h-7 text-xs bg-white/10 border-white/10 text-warm-white" min={0} placeholder="Masukkan kapasitas" /></div>
                     <div><label className="text-[10px] text-warm-white/50 block mb-1">Warna</label>
                       <div className="flex flex-wrap gap-1.5">
                         {DEFAULT_COLORS.map(color => (
@@ -2128,7 +2274,7 @@ export function CanvasEditor({
                     ? 'Tampilan pengunjung (read-only)'
                     : isNumbered
                       ? 'Pilih kolom, lalu klik pada kanvas untuk menempatkan kursi. Klik kanan untuk menghapus.'
-                      : 'Klik & drag pada grid untuk membuat zona.'}
+                      : 'Klik & drag untuk buat zona. Geser & resize zona bebas. Set kapasitas per zona.'}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -2164,7 +2310,7 @@ export function CanvasEditor({
                     )}
                     <div className={cn(isNumbered ? 'pl-7' : 'flex justify-center')}>
                       <SectionBoundary name="GridRender">
-                        {isNumbered ? renderPaintCanvas() : renderGAGrid()}
+                        {isNumbered ? renderPaintCanvas() : renderGACanvas()}
                       </SectionBoundary>
                     </div>
                   </div>
@@ -2192,7 +2338,7 @@ export function CanvasEditor({
                     {(safeLayoutData as GALayout).zones.map(zone => (
                       <div key={zone.id} className="flex items-center gap-1.5">
                         <div className="w-4 h-4 rounded-sm border-2" style={{ backgroundColor: zone.colorCode + '40', borderColor: zone.colorCode }} />
-                        <span className="text-muted-foreground">{zone.name} ({zone.capacity})</span>
+                        <span className="text-muted-foreground">{zone.name} ({zone.capacity > 0 ? `${zone.capacity} orang` : 'Belum set kapasitas'})</span>
                       </div>
                     ))}
                   </div>
